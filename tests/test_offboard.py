@@ -116,8 +116,17 @@ def test_the_original_leave_date_survives_a_second_run(staffed):
     assert staffed.user("E1")["employeeLeaveDateTime"] == "2026-11-20T09:30:00Z"
 
 
-def test_someone_with_no_account_is_a_skip_not_an_error():
+def test_someone_with_no_account_fails_so_the_leave_is_retried():
+    # A leave is only queued for someone the pipeline knew. No account means
+    # their join is still in flight; calling the leave done would let that
+    # join create a live account for someone who has left.
     actions = offboard(FakeDirectory(), GRACE, CONFIG, GROUPS, now=NOW)
+
+    assert steps(actions) == [("disable_account", "failed")]
+
+
+def test_in_a_dry_run_someone_with_no_account_is_a_skip():
+    actions = offboard(FakeDirectory(), GRACE, CONFIG, GROUPS, dry_run=True, now=NOW)
 
     assert steps(actions) == [("disable_account", "skipped")]
 

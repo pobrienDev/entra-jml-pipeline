@@ -35,6 +35,14 @@ resource "azurerm_storage_container" "state" {
   container_access_type = "private"
 }
 
+# Where Event Grid leaves an upload event it could not deliver to the parser
+# after an hour of trying, so the upload it describes is not simply forgotten.
+resource "azurerm_storage_container" "dead_letter" {
+  name                  = "jml-deadletter"
+  storage_account_id    = azurerm_storage_account.main.id
+  container_access_type = "private"
+}
+
 # Where Flex Consumption keeps the deployed code package.
 resource "azurerm_storage_container" "deployments" {
   name                  = "deployments"

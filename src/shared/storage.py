@@ -30,20 +30,26 @@ class PipelineStorage:
         )
 
     def read_feed(self, blob_name):
-        """An HR export's text. Tolerates the byte-order mark Excel adds."""
-        return self._feed.download_blob(blob_name).readall().decode("utf-8-sig")
+        """(text, modified): an HR export's text, tolerating the byte-order
+        mark Excel adds, and when the blob was last written, as a UTC ISO
+        timestamp."""
+        download = self._feed.download_blob(blob_name)
+        modified = download.properties.last_modified.astimezone(timezone.utc)
+        return download.readall().decode("utf-8-sig"), modified.isoformat(timespec="seconds")
 
     def load_snapshot(self):
-        """(employees, etag) from the last processed export, or (None, None)
-        before the first one."""
+        """(employees, etag, source_modified) from the last processed export,
+        or (None, None, None) before the first one. source_modified is when
+        that export's blob was written; None for a snapshot saved before it
+        was recorded."""
         try:
             download = self._snapshot.download_blob()
         except ResourceNotFoundError:
-            return None, None
+            return None, None, None
         data = json.loads(download.readall())
-        return data.get("employees") or {}, download.properties.etag
+        return data.get("employees") or {}, download.properties.etag, data.get("source_modified")
 
-    def save_snapshot(self, employees, source, etag):
+    def save_snapshot(self, employees, source, etag, source_modified=None):
         """Write the snapshot, but only if nobody else has since load.
 
         `etag` is what load_snapshot returned. If two exports are processed
@@ -53,6 +59,7 @@ class PipelineStorage:
         """
         body = json.dumps({
             "source": source,
+            "source_modified": source_modified,
             "saved_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             "employees": employees,
         }, ensure_ascii=False, indent=1)

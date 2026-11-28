@@ -22,9 +22,12 @@ from shared.rules import (
 )
 
 USER_FIELDS = "id,displayName,userPrincipalName,accountEnabled,employeeId"
+JOINER_FIELDS = USER_FIELDS + ",employeeLeaveDateTime"
 
 # Results an action record can carry.
 DONE, SKIPPED, WOULD, FAILED = "done", "skipped", "would", "failed"
+# A step the pipeline can't or mustn't do itself, left for a person.
+MANUAL = "manual"
 
 
 def record(employee, action, target, result, detail=""):
@@ -154,7 +157,7 @@ def onboard(client, employee, config, group_ids, dry_run=False, claimed_upns=Non
     """
     actions = []
     claimed_upns = claimed_upns if claimed_upns is not None else set()
-    account = find_account(client, employee["employee_id"])
+    account = find_account(client, employee["employee_id"], JOINER_FIELDS)
     upn = None
     if account is None:
         try:
@@ -166,6 +169,15 @@ def onboard(client, employee, config, group_ids, dry_run=False, claimed_upns=Non
 
     if account:
         user_id = account["id"]
+        if account.get("accountEnabled") is False or account.get("employeeLeaveDateTime"):
+            # Someone who was offboarded is back in the feed. Their account is
+            # not re-enabled and gets no access back: a rehire is a decision
+            # for a person, so it is recorded for one and nothing is changed.
+            actions.append(record(
+                employee, "review_rehire", account.get("userPrincipalName", user_id), MANUAL,
+                "the account is disabled or was offboarded; nothing was changed",
+            ))
+            return user_id, actions
         actions.append(record(
             employee, "create_user", account.get("userPrincipalName", user_id),
             SKIPPED, "account already exists",
@@ -267,6 +279,8 @@ def run_joiners(client, employees, config, group_ids, dry_run=False):
             actions.append(record(employee, "create_user", employee["employee_id"], FAILED, str(exc)))
             continue
         actions += done
+        if any(a["action"] == "review_rehire" for a in done):
+            continue   # left alone, so no manager is set on it either
         user_ids[employee["employee_id"]] = user_id
 
     for employee in active:

@@ -149,9 +149,9 @@ by deploying, and both are explained where the resources are defined.
 
 **Why the alert watches logs, not the poison queue.** Azure reports queue
 length only for a whole storage account, hourly. The Function app instead
-writes one log line when a message fails its last attempt and one when the
-brake refuses a file. An alert on those lines names the person and the
-reason.
+writes a log line when a message fails its last attempt, when the brake
+refuses a file, and when an export could not be processed at all. An alert
+on those lines names the person or the file, and the reason.
 
 ## Guardrails
 
@@ -203,6 +203,7 @@ Azure roles:
 | Pipeline | Storage Queue Data Contributor, Storage Table Data Contributor | The storage account |
 | Pipeline | Monitoring Metrics Publisher | Application Insights |
 | Deploy (GitHub Actions) | Website Contributor | The one Function app |
+| Event Grid | Storage Blob Data Contributor | The dead-letter container only, for upload events it could not deliver |
 | Operator (you) | Storage Blob Data Contributor | The `hr-feed` container only |
 | Operator (you) | Storage Table Data Reader | The audit table only |
 
@@ -393,8 +394,9 @@ resource group, the groups, both identities and the Graph permissions.
 ## Limits
 
 - **A returning leaver is not re-enabled.** If someone offboarded reappears
-  in a later export, their disabled account is left as it is. Rehire is a
-  decision for a person.
+  in a later export, their disabled account is left as it is, with no groups
+  added back, and the audit table records a follow-up. Rehire is a decision
+  for a person.
 - **New accounts get a random temporary password that nobody is shown.** It
   is never logged or stored. An account needs a password reset, or a
   Temporary Access Pass, before anyone can sign in to it.
