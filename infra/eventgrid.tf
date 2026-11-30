@@ -16,8 +16,8 @@ resource "azurerm_eventgrid_system_topic" "storage" {
   topic_type          = "Microsoft.Storage.StorageAccounts"
   tags                = local.tags
 
-  # The storage account has no keys, so to write a dead-lettered event the
-  # topic needs an identity and a role on that one container.
+  # No storage account here has keys, so to write a dead-lettered event the
+  # topic needs an identity with a role on the dead-letter account.
   identity {
     type         = "UserAssigned"
     identity_ids = [azurerm_user_assigned_identity.eventgrid.id]
@@ -25,7 +25,9 @@ resource "azurerm_eventgrid_system_topic" "storage" {
 }
 
 # What Event Grid writes dead-lettered events as. Its own identity, not the
-# pipeline's: it can write to the dead-letter container and do nothing else.
+# pipeline's: it can write to the dead-letter storage account and nothing
+# else. The role is on the account, not the container, because Event Grid
+# rejects a container-scoped one ("Managed Identity Authorization Error").
 resource "azurerm_user_assigned_identity" "eventgrid" {
   name                = "id-${var.name_prefix}-eventgrid"
   resource_group_name = azurerm_resource_group.main.name
@@ -34,7 +36,7 @@ resource "azurerm_user_assigned_identity" "eventgrid" {
 }
 
 resource "azurerm_role_assignment" "eventgrid_dead_letter" {
-  scope                = azurerm_storage_container.dead_letter.id
+  scope                = azurerm_storage_account.dead_letter.id
   role_definition_name = "Storage Blob Data Contributor"
   principal_id         = azurerm_user_assigned_identity.eventgrid.principal_id
   principal_type       = "ServicePrincipal"
@@ -72,7 +74,7 @@ resource "azurerm_eventgrid_system_topic_event_subscription" "hr_feed" {
   # An event given up on is written here instead of being dropped. Each
   # failed delivery also logs a "feed:" line, which raises the alert.
   storage_blob_dead_letter_destination {
-    storage_account_id          = azurerm_storage_account.main.id
+    storage_account_id          = azurerm_storage_account.dead_letter.id
     storage_blob_container_name = azurerm_storage_container.dead_letter.name
   }
 

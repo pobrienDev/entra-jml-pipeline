@@ -35,14 +35,6 @@ resource "azurerm_storage_container" "state" {
   container_access_type = "private"
 }
 
-# Where Event Grid leaves an upload event it could not deliver to the parser
-# after an hour of trying, so the upload it describes is not simply forgotten.
-resource "azurerm_storage_container" "dead_letter" {
-  name                  = "jml-deadletter"
-  storage_account_id    = azurerm_storage_account.main.id
-  container_access_type = "private"
-}
-
 # Where Flex Consumption keeps the deployed code package.
 resource "azurerm_storage_container" "deployments" {
   name                  = "deployments"
@@ -120,5 +112,41 @@ resource "azurerm_role_assignment" "feed_uploader" {
 resource "azurerm_role_assignment" "audit_reader" {
   scope                = azapi_resource.audit_table.id
   role_definition_name = "Storage Table Data Reader"
+  principal_id         = coalesce(var.feed_uploader_object_id, data.azurerm_client_config.current.object_id)
+}
+
+# Where Event Grid leaves an upload event it could not deliver to the parser
+# after an hour of trying, so the upload it describes is not simply forgotten.
+#
+# It has a storage account of its own for one reason. Event Grid will only
+# dead-letter with a managed identity if that identity holds its role on the
+# whole storage account; a role on just the container is refused. On the main
+# account that would let the identity write to the HR feed, the snapshot and
+# the deployed code. Here, the whole account is one container of dead letters.
+resource "azurerm_storage_account" "dead_letter" {
+  name                     = "st${var.name_prefix}dl${random_string.suffix.result}"
+  resource_group_name      = azurerm_resource_group.main.name
+  location                 = azurerm_resource_group.main.location
+  account_tier             = "Standard"
+  account_replication_type = "LRS"
+  tags                     = local.tags
+
+  min_tls_version                 = "TLS1_2"
+  https_traffic_only_enabled      = true
+  allow_nested_items_to_be_public = false
+  shared_access_key_enabled       = false
+  default_to_oauth_authentication = true
+}
+
+resource "azurerm_storage_container" "dead_letter" {
+  name                  = "jml-deadletter"
+  storage_account_id    = azurerm_storage_account.dead_letter.id
+  container_access_type = "private"
+}
+
+# Lets the operator read what was dead-lettered.
+resource "azurerm_role_assignment" "dead_letter_reader" {
+  scope                = azurerm_storage_account.dead_letter.id
+  role_definition_name = "Storage Blob Data Reader"
   principal_id         = coalesce(var.feed_uploader_object_id, data.azurerm_client_config.current.object_id)
 }

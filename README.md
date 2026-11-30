@@ -203,7 +203,7 @@ Azure roles:
 | Pipeline | Storage Queue Data Contributor, Storage Table Data Contributor | The storage account |
 | Pipeline | Monitoring Metrics Publisher | Application Insights |
 | Deploy (GitHub Actions) | Website Contributor | The one Function app |
-| Event Grid | Storage Blob Data Contributor | The dead-letter container only, for upload events it could not deliver |
+| Event Grid | Storage Blob Data Contributor | A storage account that holds only dead-lettered upload events. Event Grid refuses a container-scoped role, so dead letters get an account of their own |
 | Operator (you) | Storage Blob Data Contributor | The `hr-feed` container only |
 | Operator (you) | Storage Table Data Reader | The audit table only |
 
