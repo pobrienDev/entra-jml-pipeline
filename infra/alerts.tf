@@ -1,11 +1,13 @@
 # Tells a person when the pipeline has stopped short of doing its job.
 #
-# The Function app writes two log lines for exactly this purpose:
+# The Function app writes three log lines for exactly this purpose:
 #
 #   poison:  a message failed its fifth and last attempt and was moved to the
 #            poison queue. One person's join, move or leave did not complete.
 #   brake:   an HR export was refused because it would have offboarded too
 #            many people at once. Nothing in that file was processed.
+#   feed:    an HR export was not processed: it could not be read as one, it
+#            was older than the export already applied, or the parser failed.
 #
 # The alert watches the logs rather than the poison queue's length because a
 # queue-length metric is only reported for the storage account as a whole,
@@ -28,7 +30,7 @@ resource "azurerm_monitor_action_group" "alerts" {
 resource "azurerm_monitor_scheduled_query_rules_alert_v2" "needs_attention" {
   name                = "alert-${var.name_prefix}-needs-attention"
   display_name        = "JML pipeline needs attention"
-  description         = "A message reached the poison queue, or an HR export was refused by the mass-change brake."
+  description         = "A message reached the poison queue, an HR export was refused by the mass-change brake, or an export could not be processed."
   resource_group_name = azurerm_resource_group.main.name
   location            = azurerm_resource_group.main.location
   scopes              = [azurerm_application_insights.main.id]
@@ -41,7 +43,7 @@ resource "azurerm_monitor_scheduled_query_rules_alert_v2" "needs_attention" {
   criteria {
     query                   = <<-QUERY
       traces
-      | where message startswith "poison:" or message startswith "brake:"
+      | where message startswith "poison:" or message startswith "brake:" or message startswith "feed:"
       QUERY
     time_aggregation_method = "Count"
     operator                = "GreaterThan"

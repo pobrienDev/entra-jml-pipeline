@@ -8,10 +8,10 @@ function_app.py wraps them in triggers; everything worth testing is here.
 from collections import namedtuple
 
 from shared.diff import compute_changes
-from shared.hr_feed import parse_hr_export
+from shared.hr_feed import absent_columns, parse_hr_export
 from shared.mover import move
 from shared.offboard import offboard
-from shared.onboard import FAILED, WOULD, assign_manager, find_account, onboard, record
+from shared.onboard import FAILED, SKIPPED, WOULD, assign_manager, find_account, onboard, record
 
 FeedPlan = namedtuple("FeedPlan", "events manager_events snapshot errors")
 
@@ -35,17 +35,31 @@ def brake_reason(plan, previous, max_leave_percent):
     nothing in it is processed and a person decides. One leaver is always
     allowed, however small the company.
     """
-    leavers = sum(1 for event in plan.events if event["type"] == "leave")
     known = len(previous or {})
-    if not leavers or not known:
+    if not known:
         return None
     allowed = max(1, known * max_leave_percent // 100)
-    if leavers <= allowed:
-        return None
-    return (
-        f"{leavers} of {known} people would be offboarded; the limit is "
-        f"{max_leave_percent}% ({allowed})"
+
+    leavers = sum(1 for event in plan.events if event["type"] == "leave")
+    if leavers > allowed:
+        return (
+            f"{leavers} of {known} people would be offboarded; the limit is "
+            f"{max_leave_percent}% ({allowed})"
+        )
+    # The same goes for a column that arrives blank: a move that empties a
+    # title or a manager removes access just as a leave does, and a whole
+    # column of them is a broken export, not a reorganisation.
+    cleared = sum(
+        1 for event in plan.events
+        if event["type"] == "move"
+        and any(not (event["employee"].get(field) or "") for field in event["changed"])
     )
+    if cleared > allowed:
+        return (
+            f"{cleared} of {known} people would have a title or manager cleared; "
+            f"the limit is {max_leave_percent}% ({allowed})"
+        )
+    return None
 
 
 def plan_feed(text, config, previous):
@@ -60,6 +74,16 @@ def plan_feed(text, config, previous):
     Raises FeedError if the file isn't an HR export at all.
     """
     employees, errors = parse_hr_export(text, config)
+    # A column the export doesn't have is carried over from the last export,
+    # so its absence is never read as everyone's title or manager being
+    # cleared.
+    absent = absent_columns(text)
+    if absent and previous:
+        for employee in employees:
+            before = previous.get(employee["employee_id"])
+            if before:
+                for column in absent:
+                    employee[column] = before.get(column, "")
     rejected = {error.employee_id for error in errors if error.employee_id}
     events, snapshot = compute_changes(previous, employees, rejected)
     manager_events = [
@@ -107,6 +131,10 @@ def _set_manager(client, employee, dry_run):
             return [record(employee, "set_manager", employee.get("manager_id", ""), WOULD)]
         return [record(employee, "set_manager", employee.get("manager_id", ""), FAILED,
                        "the employee's own account does not exist yet")]
+    if account.get("accountEnabled") is False:
+        # The joiner left this account alone (see onboard); so does this.
+        return [record(employee, "set_manager", employee.get("manager_id", ""), SKIPPED,
+                       "the account is disabled")]
     manager = find_account(client, employee["manager_id"]) if employee.get("manager_id") else None
     return assign_manager(
         client, employee, account["id"], manager["id"] if manager else None, dry_run,

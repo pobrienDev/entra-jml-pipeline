@@ -209,3 +209,35 @@ def test_a_group_missing_from_the_tenant_fails_that_step(staffed):
                    CONFIG, without_sales)
 
     assert ("add_to_group", "dept-sales", "failed") in steps(actions)
+
+
+# --- the old groups go only once the new ones are in place ---------------------------------
+
+def test_a_refused_add_leaves_the_old_group_in_place(staffed):
+    staffed.fail_group = "g-sales"
+    to_sales = employee("E2", "Ada", "Byron", department="Sales", manager_id="E1")
+
+    actions = move(staffed, to_sales, CONFIG, GROUPS)
+
+    assert ("add_to_group", "dept-sales", "failed") in steps(actions)
+    assert "remove_from_group" not in {a["action"] for a in actions}
+    assert staffed.groups_of("E2") == ["all-staff", "dept-eng"]        # never without a department group
+
+
+def test_the_retry_after_a_refused_add_swaps_the_groups(staffed):
+    staffed.fail_group = "g-sales"
+    to_sales = employee("E2", "Ada", "Byron", department="Sales", manager_id="E1")
+    move(staffed, to_sales, CONFIG, GROUPS)
+    staffed.fail_group = None
+
+    move(staffed, to_sales, CONFIG, GROUPS)
+
+    assert staffed.groups_of("E2") == ["all-staff", "dept-sales"]
+
+
+def test_a_new_group_missing_from_the_tenant_leaves_the_old_group_in_place(staffed):
+    without_sales = {k: v for k, v in GROUPS.items() if k != "dept-sales"}
+
+    move(staffed, employee("E2", "Ada", "Byron", department="Sales", manager_id="E1"), CONFIG, without_sales)
+
+    assert staffed.groups_of("E2") == ["all-staff", "dept-eng"]

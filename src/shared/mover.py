@@ -47,15 +47,17 @@ def move(client, employee, config, group_ids, dry_run=False):
     actions = []
 
     def attempt(action, target, call, detail=""):
+        """Record one write; False only if it was tried and refused."""
         if dry_run:
             actions.append(record(employee, action, target, WOULD, detail))
-            return
+            return True
         try:
             call()
         except GraphError as exc:
             actions.append(record(employee, action, target, FAILED, str(exc)))
-            return
+            return False
         actions.append(record(employee, action, target, DONE, detail))
+        return True
 
     # 1. Attributes.
     changes = {
@@ -74,17 +76,24 @@ def move(client, employee, config, group_ids, dry_run=False):
     #    so the person is never left without access in between.
     current = {group["id"] for group in client.get_member_groups(user_id)}
     wanted = set()
+    added_all = True
     for name in groups_for(employee, config):
         group_id = group_ids.get(name)
         if group_id is None:
             actions.append(record(employee, "add_to_group", name,
                                   WOULD if dry_run else FAILED, "group does not exist in the tenant"))
+            added_all = False
             continue
         wanted.add(group_id)
         if group_id not in current:
-            attempt("add_to_group", name, lambda gid=group_id: client.add_group_member(gid, user_id))
+            if not attempt("add_to_group", name,
+                           lambda gid=group_id: client.add_group_member(gid, user_id)):
+                added_all = False
+    # Old groups go only once every new one is in place. If an add was
+    # refused, the event fails and is retried, and the removals wait for the
+    # attempt where the adds succeed.
     for name, group_id in group_ids.items():
-        if group_id in current and group_id not in wanted:
+        if added_all and group_id in current and group_id not in wanted:
             attempt("remove_from_group", name,
                     lambda gid=group_id: client.remove_group_member(gid, user_id))
 

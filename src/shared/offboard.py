@@ -21,10 +21,16 @@ split_licenses and group_kind are copied unchanged.
 from datetime import datetime, timezone
 
 from shared.graph_api import GraphError
-from shared.onboard import DONE, FAILED, SKIPPED, USER_FIELDS, WOULD, find_account, record
-
-# A step the pipeline can't or mustn't do itself, left for a person.
-MANUAL = "manual"
+from shared.onboard import (
+    DONE,
+    FAILED,
+    MANUAL,
+    SKIPPED,
+    USER_FIELDS,
+    WOULD,
+    find_account,
+    record,
+)
 
 LEAVER_FIELDS = USER_FIELDS + ",assignedLicenses,licenseAssignmentStates,employeeLeaveDateTime"
 
@@ -77,8 +83,14 @@ def offboard(client, employee, config, group_ids, dry_run=False, now=None):
     """
     account = find_account(client, employee["employee_id"], LEAVER_FIELDS)
     if account is None:
-        return [record(employee, "disable_account", employee["employee_id"], SKIPPED,
-                       "no account carries this employeeId")]
+        # A leave is only ever queued for someone the pipeline knew, so no
+        # account means their join has not finished yet (or never will).
+        # Calling that done would let a join still being retried create a
+        # live account for someone who has left. Failing sends this back to
+        # the queue: it retries until the account exists, or is set aside
+        # for a person. In a dry run the join was a dry run too.
+        return [record(employee, "disable_account", employee["employee_id"],
+                       SKIPPED if dry_run else FAILED, "no account carries this employeeId")]
     user_id = account["id"]
     upn = account.get("userPrincipalName", user_id)
     stamped = bool(account.get("employeeLeaveDateTime"))

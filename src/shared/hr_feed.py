@@ -37,6 +37,18 @@ class RowError(str):
         return error
 
 
+def absent_columns(text):
+    """The optional columns this export does not have at all (status aside,
+    which has a documented default). A missing column says nothing about its
+    values, which is different from a column that is present and blank."""
+    header = next(csv.reader(io.StringIO(text.lstrip("\ufeff"))), [])
+    present = {(name or "").strip().lower() for name in header}
+    return [
+        name for name in COLUMNS
+        if name not in REQUIRED and name != "status" and name not in present
+    ]
+
+
 def parse_hr_export(text, config=None):
     """Parse CSV text into (employees, errors).
 
@@ -65,19 +77,25 @@ def parse_hr_export(text, config=None):
         employee["status"] = employee["status"].lower() or "active"
         who = f"line {line} ({employee['employee_id'] or 'no employee_id'})"
 
-        problems = [f"missing {name}" for name in REQUIRED if not employee[name]]
+        # A leaver only has to be identified. HR often blanks the rest of a
+        # terminated row, and nothing else on it is used; rejecting it for a
+        # missing name or a retired department would leave the account enabled.
+        leaving = employee["status"] == "terminated"
+        required = ("employee_id",) if leaving else REQUIRED
+        problems = [f"missing {name}" for name in required if not employee[name]]
         if employee["employee_id"] and employee["employee_id"] in seen:
             problems.append("duplicate employee_id")
         if employee["status"] not in STATUSES:
             problems.append(f"status must be one of {', '.join(STATUSES)}")
-        if employee["start_date"]:
+        if employee["start_date"] and not leaving:
             try:
                 date.fromisoformat(employee["start_date"])
             except ValueError:
                 problems.append("start_date must be YYYY-MM-DD")
-        if employee["manager_id"] and employee["manager_id"] == employee["employee_id"]:
+        if (not leaving and employee["manager_id"]
+                and employee["manager_id"] == employee["employee_id"]):
             problems.append("manager_id is the employee's own ID")
-        if (departments is not None and employee["department"]
+        if (not leaving and departments is not None and employee["department"]
                 and employee["department"].lower() not in departments):
             problems.append(f"department {employee['department']!r} is not in the department map")
 

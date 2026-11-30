@@ -37,16 +37,21 @@ class FakeStorage:
         self.sent = []          # (event, delay_seconds)
         self.saved = []         # (employees, source, etag)
         self.fail_send_after = None
+        self.modified = {}      # blob name -> when it was written
+        self.applied = None     # when the applied export was written
 
     def read_feed(self, blob_name):
-        return self.blobs[blob_name]
+        return self.blobs[blob_name], self.modified.get(blob_name, "2026-11-15T12:00:00+00:00")
 
     def load_snapshot(self):
-        return (self.snapshot, "etag-1") if self.snapshot is not None else (None, None)
+        if self.snapshot is None:
+            return None, None, None
+        return self.snapshot, "etag-1", self.applied
 
-    def save_snapshot(self, employees, source, etag):
+    def save_snapshot(self, employees, source, etag, source_modified=None):
         self.saved.append((employees, source, etag))
         self.snapshot = employees
+        self.applied = source_modified
 
     def send(self, event, delay_seconds=0):
         if self.fail_send_after is not None and len(self.sent) >= self.fail_send_after:
@@ -376,3 +381,132 @@ def test_the_dry_run_setting_stops_the_processor_writing(wired, monkeypatch):
     processor(message(join))
 
     assert directory.writes == []
+
+
+# --- a failure anywhere still reaches the alert --------------------------------------
+
+class BrokenAudit:
+    def write(self, *args, **kwargs):
+        raise RuntimeError("audit table unavailable")
+
+
+def test_an_audit_failure_on_the_last_attempt_is_still_marked_for_the_alert(wired, caplog):
+    _, directory = wired
+    function_app._state["audit"] = BrokenAudit()
+
+    with pytest.raises(RuntimeError, match="audit table unavailable"):
+        processor(message(JOIN_ADA, dequeue_count=function_app.MAX_ATTEMPTS))
+
+    assert "poison: join E2 moved to the poison queue after 5 attempts" in caplog.text
+    assert directory.user("E2")        # the change itself was made; only its record failed
+
+
+def test_a_message_that_is_not_json_is_marked_on_its_last_attempt(wired, caplog):
+    with pytest.raises(ValueError):
+        processor(FakeQueueMessage(b"not json", function_app.MAX_ATTEMPTS))
+
+    assert "poison:" in caplog.text
+
+
+def test_a_parser_failure_is_logged_for_the_alert_and_still_raised(wired, caplog):
+    storage, _ = wired
+    storage.fail_send_after = 0
+
+    with pytest.raises(RuntimeError):
+        parser(upload(FEED + "day1.csv"))
+
+    assert "feed: an export could not be processed and will be retried: queue unavailable" in caplog.text
+
+
+def test_a_file_that_is_not_an_hr_export_raises_the_alert(wired, caplog):
+    storage, _ = wired
+    storage.blobs["notes.csv"] = "name,team\nAda,Engineering\n"
+
+    parser(upload(FEED + "notes.csv"))
+
+    assert "feed: notes.csv rejected" in caplog.text
+
+
+# --- exports arriving out of order ----------------------------------------------------
+
+def test_an_export_older_than_the_one_applied_is_ignored(wired, caplog):
+    storage, _ = wired
+    storage.blobs.update({"day2.csv": DAY_ONE, "day3.csv": DAY_ONE + "E3,Alan,Turing,Sales,,,,\n"})
+    storage.modified.update({"day2.csv": "2026-11-16T09:00:00+00:00", "day3.csv": "2026-11-17T09:00:00+00:00"})
+    parser(upload(FEED + "day3.csv"))
+    sent, snapshot = len(storage.sent), dict(storage.snapshot)
+
+    parser(upload(FEED + "day2.csv"))      # its delivery was delayed past day 3's
+
+    assert len(storage.sent) == sent       # in particular, no leave for E3
+    assert storage.snapshot == snapshot
+    assert "feed: day2.csv ignored" in caplog.text
+    assert audit_rows()[-1]["action"] == "ignore_stale_export"
+
+
+def test_the_applied_export_delivered_again_is_not_treated_as_stale(wired):
+    storage, _ = wired
+    parser(upload(FEED + "day1.csv"))
+    saved = len(storage.saved)
+
+    parser(upload(FEED + "day1.csv"))
+
+    assert len(storage.saved) == saved + 1 and storage.applied == "2026-11-15T12:00:00+00:00"
+
+
+def test_a_snapshot_saved_before_ages_were_recorded_accepts_any_export(wired):
+    storage, _ = wired
+    storage.snapshot, storage.applied = {}, None
+    storage.modified["day1.csv"] = "2020-01-01T00:00:00+00:00"
+
+    parser(upload(FEED + "day1.csv"))
+
+    assert len(storage.sent) == 3
+
+
+# --- the group lookup -------------------------------------------------------------------
+
+def test_a_lookup_with_a_group_missing_is_not_cached(wired, monkeypatch):
+    answers = [({"all-staff": "g-all"}, ["dept-eng"]), (dict(GROUPS), [])]
+    calls = []
+    monkeypatch.setattr(function_app, "resolve_groups", lambda *a: (calls.append(1), answers[len(calls) - 1])[1])
+    function_app._state.pop("groups")
+
+    assert "dept-eng" not in function_app._group_ids()
+    assert "dept-eng" in function_app._group_ids()      # looked up again, and now found
+    function_app._group_ids()
+
+    assert len(calls) == 2                               # the complete answer is cached
+
+
+# --- the dry-run setting changing while messages wait -----------------------------------
+
+def test_messages_are_stamped_with_the_mode_they_were_queued_in(wired, monkeypatch):
+    storage, _ = wired
+    parser(upload(FEED + "day1.csv"))
+    assert {e["dry_run"] for e, _ in storage.sent} == {False}
+
+    storage.sent.clear()
+    storage.snapshot = None
+    monkeypatch.setenv("JML_DRY_RUN", "true")
+    parser(upload(FEED + "day1.csv"))
+    assert {e["dry_run"] for e, _ in storage.sent} == {True}
+
+
+def test_a_real_change_is_neither_carried_out_nor_discarded_once_dry_run_is_on(wired, monkeypatch):
+    _, directory = wired
+    monkeypatch.setenv("JML_DRY_RUN", "true")
+
+    with pytest.raises(function_app.ModeChanged):
+        processor(message({**JOIN_ADA, "dry_run": False}))
+
+    assert directory.writes == []        # raising keeps the message; the queue retries it
+
+
+def test_a_previewed_change_stays_a_preview_after_dry_run_is_switched_off(wired):
+    _, directory = wired
+
+    processor(message({**JOIN_ADA, "dry_run": True}))
+
+    assert directory.writes == []
+    assert {(r["result"], r["dry_run"]) for r in audit_rows()} == {("would", True)}

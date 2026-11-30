@@ -332,3 +332,112 @@ def test_both_sample_days_run_end_to_end_and_a_rerun_changes_nothing():
     assert directory.user("E1003")["jobTitle"] == "Senior Software Engineer"
     assert directory.managers[directory.user("E1014")["id"]] == directory.user("E1013")["id"]
     assert len(directory.users) == 22
+
+
+# --- leavers are offboarded whatever else is on their row ---------------------------------
+
+def test_a_terminated_row_with_everything_else_blank_is_still_a_leave():
+    first = plan_feed(DAY_ONE, CONFIG, None)
+
+    plan = plan_feed(DAY_ONE.replace("E3,Alan,Turing,Sales,Account Executive,E1,,", "E3,,,,,,,terminated"),
+                     CONFIG, first.snapshot)
+
+    assert [(e["type"], e["employee"]["employee_id"]) for e in plan.events] == [("leave", "E3")]
+    assert plan.errors == [] and "E3" not in plan.snapshot
+
+
+def test_a_terminated_row_in_a_department_the_map_no_longer_has_is_still_a_leave():
+    first = plan_feed(DAY_ONE, CONFIG, None)
+
+    plan = plan_feed(DAY_ONE.replace("E3,Alan,Turing,Sales,Account Executive,E1,,",
+                                     "E3,Alan,Turing,Legal,Counsel,E1,not-a-date,terminated"),
+                     CONFIG, first.snapshot)
+
+    assert [e["type"] for e in plan.events] == ["leave"] and plan.errors == []
+
+
+def test_an_active_row_is_still_held_to_every_rule():
+    plan = plan_feed(HEADER + "E3,,,,,,,active\n", CONFIG, None)
+
+    assert plan.events == [] and len(plan.errors) == 1
+
+
+# --- a column that is missing, and a column that is blank ----------------------------------
+
+def test_an_export_without_the_optional_columns_changes_nobody():
+    first = plan_feed(DAY_ONE, CONFIG, None)
+    slim = "employee_id,first_name,last_name,department\nE1,Grace,Hopper,Engineering\nE2,Ada,Byron,Engineering\nE3,Alan,Turing,Sales\n"
+
+    plan = plan_feed(slim, CONFIG, first.snapshot)
+
+    assert plan.events == []
+    assert plan.snapshot["E2"]["manager_id"] == "E1"                 # remembered, not wiped
+    assert plan.snapshot["E1"]["title"] == "Engineering Manager"
+
+
+def test_a_department_change_in_a_slim_export_is_still_a_move():
+    first = plan_feed(DAY_ONE, CONFIG, None)
+    slim = "employee_id,first_name,last_name,department\nE1,Grace,Hopper,Engineering\nE2,Ada,Byron,Sales\nE3,Alan,Turing,Sales\n"
+
+    plan = plan_feed(slim, CONFIG, first.snapshot)
+
+    assert [(e["type"], e["employee"]["employee_id"], e["changed"]) for e in plan.events] == [
+        ("move", "E2", ["department"]),
+    ]
+
+
+def test_a_column_that_arrives_blank_for_everyone_trips_the_brake():
+    known = plan_feed(roster(20).replace(",Engineer,,,", ",Engineer,M1,,"), CONFIG, None).snapshot
+
+    plan = plan_feed(roster(20), CONFIG, known)        # manager_id present, and empty throughout
+
+    assert len([e for e in plan.events if e["type"] == "move"]) == 20
+    assert brake_reason(plan, known, 10) == (
+        "20 of 20 people would have a title or manager cleared; the limit is 10% (2)"
+    )
+
+
+def test_a_few_cleared_managers_and_any_number_of_ordinary_moves_pass():
+    with_managers = roster(20).replace(",Engineer,,,", ",Engineer,M1,,")
+    known = plan_feed(with_managers, CONFIG, None).snapshot
+    two_cleared = with_managers.replace("E1,Ada,Byron,Engineering,Engineer,M1,,", "E1,Ada,Byron,Engineering,Engineer,,,", 1)
+    two_cleared = two_cleared.replace("E2,Ada,Byron,Engineering,Engineer,M1,,", "E2,Ada,Byron,Engineering,Engineer,,,", 1)
+    everyone_moved = with_managers.replace(",Engineer,M1,,", ",Engineer,M2,,")
+    assert len(known) == 20
+    assert len(plan_feed(two_cleared, CONFIG, known).events) == 2
+    assert len(plan_feed(everyone_moved, CONFIG, known).events) == 20
+
+    assert brake_reason(plan_feed(two_cleared, CONFIG, known), known, 10) is None
+    assert brake_reason(plan_feed(everyone_moved, CONFIG, known), known, 10) is None
+
+
+# --- a returning leaver, and a leave that overtakes its join -------------------------------
+
+def test_a_returning_leaver_is_left_alone_and_flagged_for_a_person():
+    directory = FakeDirectory()
+    ada = employee("E2", "Ada", "Byron", manager_id="E1")
+    handle_event(directory, join("E1", "Grace", "Hopper"), CONFIG, GROUPS)
+    handle_event(directory, {"type": "join", "employee": ada}, CONFIG, GROUPS)
+    handle_event(directory, {"type": "leave", "employee": ada}, CONFIG, GROUPS)
+    writes = list(directory.writes)
+
+    joined = handle_event(directory, {"type": "join", "employee": ada}, CONFIG, GROUPS)
+    managed = handle_event(directory, {"type": "manager", "employee": ada}, CONFIG, GROUPS)
+
+    assert directory.writes == writes
+    assert directory.user("E2")["accountEnabled"] is False and directory.groups_of("E2") == []
+    assert [(a["action"], a["result"]) for a in joined] == [("review_rehire", "manual")]
+    assert [(a["action"], a["result"]) for a in managed] == [("set_manager", "skipped")]
+
+
+def test_a_leave_that_arrives_before_its_join_waits_for_it():
+    directory = FakeDirectory()
+    ada = employee("E2", "Ada", "Byron")
+
+    with pytest.raises(EventFailed, match="no account carries this employeeId"):
+        handle_event(directory, {"type": "leave", "employee": ada}, CONFIG, GROUPS)
+
+    handle_event(directory, {"type": "join", "employee": ada}, CONFIG, GROUPS)      # the late join lands
+    handle_event(directory, {"type": "leave", "employee": ada}, CONFIG, GROUPS)     # the leave's retry
+
+    assert directory.user("E2")["accountEnabled"] is False and directory.groups_of("E2") == []
