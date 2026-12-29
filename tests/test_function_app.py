@@ -37,16 +37,21 @@ class FakeStorage:
         self.sent = []          # (event, delay_seconds)
         self.saved = []         # (employees, source, etag)
         self.fail_send_after = None
+        self.modified = {}      # blob name -> when it was written
+        self.applied = None     # when the applied export was written
 
     def read_feed(self, blob_name):
-        return self.blobs[blob_name]
+        return self.blobs[blob_name], self.modified.get(blob_name, "2026-11-15T12:00:00+00:00")
 
     def load_snapshot(self):
-        return (self.snapshot, "etag-1") if self.snapshot is not None else (None, None)
+        if self.snapshot is None:
+            return None, None, None
+        return self.snapshot, "etag-1", self.applied
 
-    def save_snapshot(self, employees, source, etag):
+    def save_snapshot(self, employees, source, etag, source_modified=None):
         self.saved.append((employees, source, etag))
         self.snapshot = employees
+        self.applied = source_modified
 
     def send(self, event, delay_seconds=0):
         if self.fail_send_after is not None and len(self.sent) >= self.fail_send_after:
@@ -89,7 +94,8 @@ processor = function_app.processor.build().get_user_function()
 
 def upload(url):
     return func.EventGridEvent(
-        id="1", data={"url": url, "api": "PutBlob"}, topic="t", subject="s",
+        id="1", data={"url": url, "api": "PutBlob"}, topic="t",
+        subject="/blobServices/default/containers/hr-feed/blobs/" + url.rpartition("/")[2],
         event_type="Microsoft.Storage.BlobCreated", event_time=None, data_version="1",
     )
 
@@ -376,3 +382,204 @@ def test_the_dry_run_setting_stops_the_processor_writing(wired, monkeypatch):
     processor(message(join))
 
     assert directory.writes == []
+
+
+# --- a failure anywhere still reaches the alert --------------------------------------
+
+class BrokenAudit:
+    def write(self, *args, **kwargs):
+        raise RuntimeError("audit table unavailable")
+
+
+def test_an_audit_failure_on_the_last_attempt_is_still_marked_for_the_alert(wired, caplog):
+    _, directory = wired
+    function_app._state["audit"] = BrokenAudit()
+
+    with pytest.raises(RuntimeError, match="audit table unavailable"):
+        processor(message(JOIN_ADA, dequeue_count=function_app.MAX_ATTEMPTS))
+
+    assert "poison: join E2 moved to the poison queue after 5 attempts" in caplog.text
+    assert directory.user("E2")        # the change itself was made; only its record failed
+
+
+def test_a_message_that_is_not_json_is_marked_on_its_last_attempt(wired, caplog):
+    with pytest.raises(ValueError):
+        processor(FakeQueueMessage(b"not json", function_app.MAX_ATTEMPTS))
+
+    assert "poison:" in caplog.text
+
+
+@pytest.mark.parametrize("body", [b"[1]", b'"text"', b"null"])
+def test_a_message_that_is_json_but_not_an_object_is_marked_on_its_last_attempt(wired, caplog, body):
+    with pytest.raises(ValueError, match="not a JSON object"):
+        processor(FakeQueueMessage(body, function_app.MAX_ATTEMPTS))
+
+    assert "poison:" in caplog.text
+
+
+def test_a_parser_failure_is_logged_for_the_alert_and_still_raised(wired, caplog):
+    storage, _ = wired
+    storage.fail_send_after = 0
+
+    with pytest.raises(RuntimeError):
+        parser(upload(FEED + "day1.csv"))
+
+    (line,) = [r.getMessage() for r in caplog.records if r.getMessage().startswith("feed:")]
+    assert "day1.csv could not be processed" in line and "queue unavailable" in line
+
+
+def test_a_file_that_is_not_an_hr_export_raises_the_alert(wired, caplog):
+    storage, _ = wired
+    storage.blobs["notes.csv"] = "name,team\nAda,Engineering\n"
+
+    parser(upload(FEED + "notes.csv"))
+
+    assert "feed: notes.csv rejected" in caplog.text
+
+
+# --- exports arriving out of order ----------------------------------------------------
+
+def test_an_export_older_than_the_one_applied_is_ignored(wired, caplog):
+    storage, _ = wired
+    storage.blobs.update({"day2.csv": DAY_ONE, "day3.csv": DAY_ONE + "E3,Alan,Turing,Sales,,,,\n"})
+    storage.modified.update({"day2.csv": "2026-11-16T09:00:00+00:00", "day3.csv": "2026-11-17T09:00:00+00:00"})
+    parser(upload(FEED + "day3.csv"))
+    sent, snapshot = len(storage.sent), dict(storage.snapshot)
+
+    parser(upload(FEED + "day2.csv"))      # its delivery was delayed past day 3's
+
+    assert len(storage.sent) == sent       # in particular, no leave for E3
+    assert storage.snapshot == snapshot
+    assert "feed: day2.csv ignored" in caplog.text
+    assert audit_rows()[-1]["action"] == "ignore_stale_export"
+
+
+def test_a_stale_export_that_had_failed_part_way_says_what_to_check(wired, caplog):
+    storage, _ = wired
+    storage.blobs.update({"a.csv": DAY_ONE + "E9,Wrong,Person,Sales,,,,\n", "b.csv": DAY_ONE})
+    storage.modified.update({"a.csv": "2026-11-16T09:00:00+00:00", "b.csv": "2026-11-16T09:20:00+00:00"})
+    storage.fail_send_after = 3
+    with pytest.raises(RuntimeError):
+        parser(upload(FEED + "a.csv"))      # E9's join is queued, then it fails
+    storage.fail_send_after = None
+    parser(upload(FEED + "b.csv"))
+
+    parser(upload(FEED + "a.csv"))          # Event Grid's redelivery
+
+    assert "E9" in {e["employee"]["employee_id"] for e, _ in storage.sent} and "E9" not in storage.snapshot
+    assert "check the audit table for changes it had already queued" in caplog.text
+    assert "already queued" in audit_rows()[-1]["detail"]
+
+
+def test_the_applied_export_delivered_again_is_not_treated_as_stale(wired):
+    storage, _ = wired
+    parser(upload(FEED + "day1.csv"))
+    saved = len(storage.saved)
+
+    parser(upload(FEED + "day1.csv"))
+
+    assert len(storage.saved) == saved + 1 and storage.applied == "2026-11-15T12:00:00+00:00"
+
+
+def test_a_snapshot_saved_before_ages_were_recorded_accepts_any_export(wired):
+    storage, _ = wired
+    storage.snapshot, storage.applied = {}, None
+    storage.modified["day1.csv"] = "2020-01-01T00:00:00+00:00"
+
+    parser(upload(FEED + "day1.csv"))
+
+    assert len(storage.sent) == 3
+
+
+# --- the group lookup -------------------------------------------------------------------
+
+def test_a_lookup_with_a_group_missing_is_not_cached(wired, monkeypatch):
+    answers = [({"all-staff": "g-all"}, ["dept-eng"]), (dict(GROUPS), [])]
+    calls = []
+    monkeypatch.setattr(function_app, "resolve_groups", lambda *a: (calls.append(1), answers[len(calls) - 1])[1])
+    function_app._state.pop("groups")
+
+    assert "dept-eng" not in function_app._group_ids()
+    assert "dept-eng" in function_app._group_ids()      # looked up again, and now found
+    function_app._group_ids()
+
+    assert len(calls) == 2                               # the complete answer is cached
+
+
+# --- the dry-run setting changing while messages wait -----------------------------------
+
+def test_messages_are_stamped_with_the_mode_they_were_queued_in(wired, monkeypatch):
+    storage, _ = wired
+    parser(upload(FEED + "day1.csv"))
+    assert {e["dry_run"] for e, _ in storage.sent} == {False}
+
+    storage.sent.clear()
+    storage.snapshot = None
+    monkeypatch.setenv("JML_DRY_RUN", "true")
+    parser(upload(FEED + "day1.csv"))
+    assert {e["dry_run"] for e, _ in storage.sent} == {True}
+
+
+def test_a_real_change_is_neither_carried_out_nor_discarded_once_dry_run_is_on(wired, monkeypatch):
+    _, directory = wired
+    monkeypatch.setenv("JML_DRY_RUN", "true")
+
+    with pytest.raises(function_app.ModeChanged):
+        processor(message({**JOIN_ADA, "dry_run": False}))
+
+    assert directory.writes == []        # raising keeps the message; the queue retries it
+
+
+def test_a_previewed_change_stays_a_preview_after_dry_run_is_switched_off(wired):
+    _, directory = wired
+
+    processor(message({**JOIN_ADA, "dry_run": True}))
+
+    assert directory.writes == []
+    assert {(r["result"], r["dry_run"]) for r in audit_rows()} == {("would", True)}
+
+
+# --- a column that disappears ------------------------------------------------------------
+
+def test_a_renamed_column_is_processed_but_raises_the_alert(wired, caplog):
+    storage, _ = wired
+    parser(upload(FEED + "day1.csv"))
+    sent = len(storage.sent)
+    storage.blobs["day2.csv"] = DAY_ONE.replace("title", "job_title")
+
+    parser(upload(FEED + "day2.csv"))
+
+    assert len(storage.sent) == sent and storage.snapshot["E1"]["title"] == "Engineering Manager"
+    assert "feed: day2.csv processed, but it has no column title" in caplog.text
+    assert (audit_rows()[-1]["action"], audit_rows()[-1]["result"]) == ("missing_column", "manual")
+
+
+def test_a_column_the_feed_never_had_raises_nothing(wired, caplog):
+    storage, _ = wired
+    slim = "employee_id,first_name,last_name,department\nE1,Grace,Hopper,Engineering\n"
+    storage.blobs.update({"day1.csv": slim, "day2.csv": slim})
+
+    parser(upload(FEED + "day1.csv"))
+    parser(upload(FEED + "day2.csv"))
+
+    assert "feed:" not in caplog.text
+
+
+# --- a rehire who leaves again -------------------------------------------------------------
+
+def test_a_rehires_second_leave_still_revokes_sessions_when_the_first_try_failed(wired):
+    _, directory = wired
+    leave = {"type": "leave", "employee": JOIN_ADA["employee"]}
+    processor(message(JOIN_ADA))
+    processor(message(leave))
+    directory.user("E2")["accountEnabled"] = True       # a person approved the rehire
+    directory.fail_on = {"revoke_sessions"}
+    with pytest.raises(EventFailed, match="revoke_sessions"):
+        processor(message(leave, dequeue_count=1))
+    directory.fail_on = set()
+    before = len(directory.writes)
+
+    processor(message(leave, dequeue_count=2))
+
+    assert "revoke_sessions" in [w[0] for w in directory.writes[before:]]
+    assert directory.user("E2")["accountEnabled"] is False

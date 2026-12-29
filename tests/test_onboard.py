@@ -50,18 +50,19 @@ class FakeDirectory:
         if operation in self.fail_on:
             raise GraphError(f"Graph API error (403) — refused: {operation}", status=403)
 
-    # reads
+    # reads: copies, as Graph's answers are, so a later write doesn't change
+    # what the code under test has already read
     def get_user(self, upn, select):
         for user in self.users.values():
             if user["userPrincipalName"] == upn:
-                return user
+                return dict(user)
         return None
 
     def address_holder(self, local, domain):
         return None
 
     def find_users_by_employee_id(self, employee_id, select):
-        return [u for u in self.users.values() if u.get("employeeId") == employee_id]
+        return [dict(u) for u in self.users.values() if u.get("employeeId") == employee_id]
 
     def find_groups_by_name(self, name):
         return [{"id": gid, "displayName": n} for n, gid in self.groups.items() if n == name]
@@ -126,7 +127,7 @@ class FakeDirectory:
 
     # helpers for assertions
     def user(self, employee_id):
-        (found,) = self.find_users_by_employee_id(employee_id, "")
+        (found,) = [u for u in self.users.values() if u.get("employeeId") == employee_id]
         return found
 
     def groups_of(self, employee_id):
@@ -425,3 +426,18 @@ def test_two_groups_with_the_same_name_stop_the_run():
 
     with pytest.raises(ProvisionError, match="2 groups are named 'all-staff'"):
         resolve_groups(Twins(), CONFIG)
+
+
+# --- a returning leaver in a local run ----------------------------------------------
+
+def test_a_local_run_sets_no_manager_on_a_disabled_account():
+    directory = FakeDirectory()
+    ada, grace = TEAM[:2]
+    run_joiners(directory, [grace, {**ada, "manager_id": ""}], CONFIG, GROUPS)
+    directory.user("E2")["accountEnabled"] = False
+    writes = list(directory.writes)
+
+    actions = run_joiners(directory, [ada, grace], CONFIG, GROUPS)      # now Ada has a manager
+
+    assert directory.writes == writes and directory.managers == {}
+    assert [a["action"] for a in actions if a["employee_id"] == "E2"] == ["review_rehire"]

@@ -149,9 +149,10 @@ by deploying, and both are explained where the resources are defined.
 
 **Why the alert watches logs, not the poison queue.** Azure reports queue
 length only for a whole storage account, hourly. The Function app instead
-writes one log line when a message fails its last attempt and one when the
-brake refuses a file. An alert on those lines names the person and the
-reason.
+writes a log line when a message fails its last attempt, when the brake
+refuses a file, when an export could not be processed at all, and when one
+arrives without a column earlier exports had. An alert on those lines names
+the person or the file, and the reason.
 
 ## Guardrails
 
@@ -203,6 +204,7 @@ Azure roles:
 | Pipeline | Storage Queue Data Contributor, Storage Table Data Contributor | The storage account |
 | Pipeline | Monitoring Metrics Publisher | Application Insights |
 | Deploy (GitHub Actions) | Website Contributor | The one Function app |
+| Event Grid | Storage Blob Data Contributor | A storage account that holds only dead-lettered upload events. Event Grid refuses a container-scoped role, so dead letters get an account of their own |
 | Operator (you) | Storage Blob Data Contributor | The `hr-feed` container only |
 | Operator (you) | Storage Table Data Reader | The audit table only |
 
@@ -393,8 +395,14 @@ resource group, the groups, both identities and the Graph permissions.
 ## Limits
 
 - **A returning leaver is not re-enabled.** If someone offboarded reappears
-  in a later export, their disabled account is left as it is. Rehire is a
-  decision for a person.
+  in a later export, their disabled account is left as it is, with no groups
+  added back, and the audit table records a follow-up. Rehire is a decision
+  for a person. Re-enable the account before HR lists them again and the join
+  restores their groups; re-enable it afterwards and the groups are added
+  back by hand.
+- **Two rows that disagree are both ignored.** If an export lists someone as
+  both active and terminated, neither row is used, the person is left as they
+  were, and the audit table records it.
 - **New accounts get a random temporary password that nobody is shown.** It
   is never logged or stored. An account needs a password reset, or a
   Temporary Access Pass, before anyone can sign in to it.

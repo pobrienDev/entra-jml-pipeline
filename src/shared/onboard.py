@@ -25,6 +25,8 @@ USER_FIELDS = "id,displayName,userPrincipalName,accountEnabled,employeeId"
 
 # Results an action record can carry.
 DONE, SKIPPED, WOULD, FAILED = "done", "skipped", "would", "failed"
+# A step the pipeline can't or mustn't do itself, left for a person.
+MANUAL = "manual"
 
 
 def record(employee, action, target, result, detail=""):
@@ -70,6 +72,13 @@ def find_account(client, employee_id, select=USER_FIELDS):
             "resolve the duplicate before the pipeline touches either"
         )
     return matches[0] if matches else None
+
+
+def review_rehire(employee, account):
+    """The record for a disabled account the feed says is active. The joiner
+    and the mover both leave such an account exactly as it is."""
+    return record(employee, "review_rehire", account.get("userPrincipalName", account["id"]), MANUAL,
+                  "the account is disabled; nothing was changed")
 
 
 class _AlreadyTheirs(Exception):
@@ -166,6 +175,14 @@ def onboard(client, employee, config, group_ids, dry_run=False, claimed_upns=Non
 
     if account:
         user_id = account["id"]
+        if account.get("accountEnabled") is False:
+            # Someone who was offboarded is back in the feed. Their account is
+            # not re-enabled and gets no access back: a rehire is a decision
+            # for a person, so it is recorded for one and nothing is changed.
+            # An enabled account that still carries a leave date is that
+            # decision already made (the leaver only stamps the date once the
+            # account is disabled), so it is treated like any other.
+            return user_id, [review_rehire(employee, account)]
         actions.append(record(
             employee, "create_user", account.get("userPrincipalName", user_id),
             SKIPPED, "account already exists",
@@ -267,6 +284,8 @@ def run_joiners(client, employees, config, group_ids, dry_run=False):
             actions.append(record(employee, "create_user", employee["employee_id"], FAILED, str(exc)))
             continue
         actions += done
+        if any(a["action"] == "review_rehire" for a in done):
+            continue   # left alone, so no manager is set on it either
         user_ids[employee["employee_id"]] = user_id
 
     for employee in active:
