@@ -441,3 +441,52 @@ def test_a_leave_that_arrives_before_its_join_waits_for_it():
     handle_event(directory, {"type": "leave", "employee": ada}, CONFIG, GROUPS)     # the leave's retry
 
     assert directory.user("E2")["accountEnabled"] is False and directory.groups_of("E2") == []
+
+
+def test_a_returning_leaver_who_then_moves_is_still_left_alone():
+    directory = FakeDirectory()
+    ada = employee("E2", "Ada", "Byron")
+    for kind in ("join", "leave", "join"):
+        handle_event(directory, {"type": kind, "employee": ada}, CONFIG, GROUPS)
+    writes = list(directory.writes)
+    to_sales = employee("E2", "Ada", "Byron", department="Sales", manager_id="E1")
+
+    actions = handle_event(directory, {"type": "move", "employee": to_sales}, CONFIG, GROUPS)
+
+    assert directory.writes == writes and directory.groups_of("E2") == []
+    assert [(a["action"], a["result"]) for a in actions] == [("review_rehire", "manual")]
+
+
+def test_a_rehire_a_person_has_approved_gets_their_groups_and_moves_as_usual():
+    directory = FakeDirectory()
+    ada = employee("E2", "Ada", "Byron")
+    for kind in ("join", "leave"):
+        handle_event(directory, {"type": kind, "employee": ada}, CONFIG, GROUPS)
+    directory.user("E2")["accountEnabled"] = True       # re-enabled; the old leave date is still there
+    assert directory.user("E2")["employeeLeaveDateTime"]
+
+    handle_event(directory, {"type": "join", "employee": ada}, CONFIG, GROUPS)
+    assert directory.groups_of("E2") == ["all-staff", "dept-eng"]
+
+    to_sales = employee("E2", "Ada", "Byron", department="Sales")
+    handle_event(directory, {"type": "move", "employee": to_sales}, CONFIG, GROUPS)
+    assert directory.groups_of("E2") == ["all-staff", "dept-sales"]
+
+
+# --- one person, two rows that disagree ------------------------------------------------------
+
+ALAN = "E3,Alan,Turing,Sales,Account Executive,E1,,"
+
+
+@pytest.mark.parametrize("rows", [
+    f"E3,,,,,,,terminated\n{ALAN}",
+    f"{ALAN}\nE3,,,,,,,terminated",
+    "E3,,Turing,Sales,,,,active\nE3,,,,,,,terminated",      # the active row is itself broken
+])
+def test_active_and_terminated_rows_for_one_person_change_nothing_in_either_order(rows):
+    first = plan_feed(DAY_ONE, CONFIG, None)
+
+    plan = plan_feed(DAY_ONE.replace(ALAN, rows), CONFIG, first.snapshot)
+
+    assert plan.events == [] and plan.snapshot == first.snapshot
+    assert any("both active and terminated" in error for error in plan.errors)

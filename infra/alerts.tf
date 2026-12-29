@@ -8,6 +8,7 @@
 #            many people at once. Nothing in that file was processed.
 #   feed:    an HR export was not processed: it could not be read as one, it
 #            was older than the export already applied, or the parser failed.
+#            Or it was processed without a column earlier exports had.
 #
 # The alert watches the logs rather than the poison queue's length because a
 # queue-length metric is only reported for the storage account as a whole,

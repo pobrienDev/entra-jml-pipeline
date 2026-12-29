@@ -24,6 +24,7 @@ from shared.onboard import (
     assign_manager,
     find_account,
     record,
+    review_rehire,
 )
 from shared.rules import groups_for
 
@@ -42,6 +43,11 @@ def move(client, employee, config, group_ids, dry_run=False):
     if account is None:
         return [record(employee, "update_attributes", employee["employee_id"], FAILED,
                        "no account carries this employeeId")]
+    if account.get("accountEnabled") is False:
+        # A returning leaver counts as active in the snapshot, so a later
+        # change to their record arrives here as a move. The joiner gave the
+        # account nothing back (see onboard); neither does this.
+        return [review_rehire(employee, account)]
     user_id = account["id"]
     upn = account.get("userPrincipalName", user_id)
     actions = []

@@ -13,7 +13,7 @@ from shared.mover import move
 from shared.offboard import offboard
 from shared.onboard import FAILED, SKIPPED, WOULD, assign_manager, find_account, onboard, record
 
-FeedPlan = namedtuple("FeedPlan", "events manager_events snapshot errors")
+FeedPlan = namedtuple("FeedPlan", "events manager_events snapshot errors carried")
 
 
 class EventFailed(Exception):
@@ -71,6 +71,8 @@ def plan_feed(text, config, previous):
                       delay so the manager's account exists first
       snapshot        what to remember for the next export
       errors          rejected rows
+      carried         columns this export lacks but earlier ones filled in,
+                      whose last known values were kept
     Raises FeedError if the file isn't an HR export at all.
     """
     employees, errors = parse_hr_export(text, config)
@@ -78,6 +80,11 @@ def plan_feed(text, config, previous):
     # so its absence is never read as everyone's title or manager being
     # cleared.
     absent = absent_columns(text)
+    # Keeping old values is safe but must not be quiet: a renamed column
+    # looks the same as a missing one, and until someone notices, no change
+    # to it is acted on. A column that never held anything isn't worth it.
+    carried = [column for column in absent
+               if any(before.get(column) for before in (previous or {}).values())]
     if absent and previous:
         for employee in employees:
             before = previous.get(employee["employee_id"])
@@ -91,11 +98,12 @@ def plan_feed(text, config, previous):
         for event in events
         if event["type"] == "join" and event["employee"].get("manager_id")
     ]
-    return FeedPlan(events, manager_events, snapshot, errors)
+    return FeedPlan(events, manager_events, snapshot, errors, carried)
 
 
-def handle_event(client, event, config, group_ids, dry_run=False):
-    """Carry out one event. Returns the action records.
+def handle_event(client, event, config, group_ids, dry_run=False, retry=False):
+    """Carry out one event. Returns the action records. retry says an earlier
+    attempt at the same event failed (see offboard).
 
     Raises EventFailed if any step failed, with the records attached as
     .actions, and UnsupportedEvent for a type with no handler.
@@ -110,7 +118,7 @@ def handle_event(client, event, config, group_ids, dry_run=False):
     elif kind == "move":
         actions = move(client, employee, config, group_ids, dry_run)
     elif kind == "leave":
-        actions = offboard(client, employee, config, group_ids, dry_run)
+        actions = offboard(client, employee, config, group_ids, dry_run, retry=retry)
     else:
         raise UnsupportedEvent(f"unknown event type {kind!r}")
 

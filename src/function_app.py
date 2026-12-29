@@ -15,8 +15,8 @@ nothing.
 Three log lines exist to be alerted on (see infra/alerts.tf): one starting
 "poison:" when a message has failed its last attempt, one starting "brake:"
 when an export is refused by the mass-change brake, and one starting "feed:"
-when an export could not be read, was ignored as out of date, or made the
-parser fail.
+when an export could not be read, was ignored as out of date, lacked a column
+earlier exports had, or made the parser fail.
 """
 
 import json
@@ -33,7 +33,7 @@ from shared.config import build_config
 from shared.events import brake_reason, handle_event, plan_feed
 from shared.graph_api import GraphClient
 from shared.hr_feed import FeedError
-from shared.onboard import FAILED, resolve_groups
+from shared.onboard import FAILED, MANUAL, resolve_groups
 from shared.storage import PipelineStorage
 
 app = func.FunctionApp()
@@ -139,7 +139,10 @@ def parser(event: func.EventGridEvent) -> None:
     except Exception as exc:
         # Event Grid redelivers for an hour and then gives up. Without this
         # line nobody would be told that an upload was never processed.
-        logging.error("feed: an export could not be processed and will be retried: %s", exc)
+        logging.error(
+            "feed: %s could not be processed on this delivery (Event Grid retries for up to an hour): %s",
+            event.subject, exc,
+        )
         raise
 
 
@@ -159,8 +162,13 @@ def _parse(event):
         # written before the one already applied would be diffed against a
         # newer snapshot and undo it: people who joined since would look
         # like leavers. Both timestamps are UTC ISO strings, so they compare
-        # as text.
-        reason = f"written {modified}, older than the export already applied ({applied})"
+        # as text. An earlier delivery of this one may have queued some
+        # changes before it failed. The snapshot never learned of those, so
+        # no later export will undo them; whoever reads this has to check.
+        reason = (
+            f"written {modified}, older than the export already applied ({applied}); if an earlier "
+            "delivery of it failed, check the audit table for changes it had already queued"
+        )
         logging.error("feed: %s ignored: %s", blob_name, reason)
         _audit().write([_feed_record("ignore_stale_export", blob_name, FAILED, reason)], blob_name, "feed")
         return
@@ -183,6 +191,10 @@ def _parse(event):
         _audit().write([_feed_record("mass_change_brake", blob_name, FAILED, reason)], blob_name, "feed")
         return
 
+    if plan.carried:
+        detail = f"no column {', '.join(plan.carried)}; the last known values were kept"
+        logging.warning("feed: %s processed, but it has %s", blob_name, detail)
+        _audit().write([_feed_record("missing_column", blob_name, MANUAL, detail)], blob_name, "feed")
     for error in plan.errors:
         logging.warning("parser: %s rejected row: %s", blob_name, error)
     _audit().write(
@@ -237,7 +249,10 @@ def processor(msg: func.QueueMessage) -> None:
     # included, so the final attempt is always marked for the alert whatever
     # it was that failed.
     try:
-        item = json.loads(msg.get_body().decode("utf-8"))
+        body = json.loads(msg.get_body().decode("utf-8"))
+        if not isinstance(body, dict):   # the handler below relies on item being one
+            raise ValueError("the message is not a JSON object")
+        item = body
         employee_id = (item.get("employee") or {}).get("employee_id", "?")
         if "dry_run" in item:
             if dry_run and not item["dry_run"]:
@@ -250,7 +265,7 @@ def processor(msg: func.QueueMessage) -> None:
             # Queued during a dry run: it stays a preview even if dry run
             # has since been switched off.
             dry_run = dry_run or bool(item["dry_run"])
-        actions = handle_event(_graph(), item, _config(), _group_ids(), dry_run)
+        actions = handle_event(_graph(), item, _config(), _group_ids(), dry_run, retry=attempt > 1)
         audit(actions)
     except Exception as exc:
         logging.error(

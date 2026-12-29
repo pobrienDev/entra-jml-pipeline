@@ -57,6 +57,10 @@ def parse_hr_export(text, config=None):
     list of RowError messages, one per rejected row, each naming the line
     and the employee. With a config, a department the department map doesn't know
     is an error: there would be no groups to give that person.
+
+    If one person has both an active and a terminated row, none of their
+    rows is used: guessing wrong either locks out an employee or keeps a
+    leaver's account open.
     """
     reader = csv.DictReader(io.StringIO(text.lstrip("﻿")))
     header = [(name or "").strip().lower() for name in (reader.fieldnames or [])]
@@ -65,7 +69,7 @@ def parse_hr_export(text, config=None):
         raise FeedError(f"not an HR export: missing column(s) {', '.join(missing)}")
     departments = known_departments(config) if config else None
 
-    employees, errors, seen = [], [], set()
+    accepted, errors, seen, statuses = [], [], set(), {}
     for line, raw in enumerate(reader, start=2):   # line 1 is the header
         row = {
             (key or "").strip().lower(): (value or "").strip()
@@ -76,6 +80,7 @@ def parse_hr_export(text, config=None):
         employee = {name: row.get(name, "") for name in COLUMNS}
         employee["status"] = employee["status"].lower() or "active"
         who = f"line {line} ({employee['employee_id'] or 'no employee_id'})"
+        statuses.setdefault(employee["employee_id"], set()).add(employee["status"])
 
         # A leaver only has to be identified. HR often blanks the rest of a
         # terminated row, and nothing else on it is used; rejecting it for a
@@ -103,5 +108,15 @@ def parse_hr_export(text, config=None):
             errors.append(RowError(f"{who}: {'; '.join(problems)}", employee["employee_id"]))
             continue
         seen.add(employee["employee_id"])
-        employees.append(employee)
+        accepted.append((who, employee))
+
+    employees = []
+    for who, employee in accepted:
+        if statuses[employee["employee_id"]].issuperset(STATUSES):
+            errors.append(RowError(
+                f"{who}: the export lists this employee as both active and terminated",
+                employee["employee_id"],
+            ))
+        else:
+            employees.append(employee)
     return employees, errors

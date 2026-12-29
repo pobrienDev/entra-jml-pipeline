@@ -150,8 +150,9 @@ by deploying, and both are explained where the resources are defined.
 **Why the alert watches logs, not the poison queue.** Azure reports queue
 length only for a whole storage account, hourly. The Function app instead
 writes a log line when a message fails its last attempt, when the brake
-refuses a file, and when an export could not be processed at all. An alert
-on those lines names the person or the file, and the reason.
+refuses a file, when an export could not be processed at all, and when one
+arrives without a column earlier exports had. An alert on those lines names
+the person or the file, and the reason.
 
 ## Guardrails
 
@@ -396,7 +397,12 @@ resource group, the groups, both identities and the Graph permissions.
 - **A returning leaver is not re-enabled.** If someone offboarded reappears
   in a later export, their disabled account is left as it is, with no groups
   added back, and the audit table records a follow-up. Rehire is a decision
-  for a person.
+  for a person. Re-enable the account before HR lists them again and the join
+  restores their groups; re-enable it afterwards and the groups are added
+  back by hand.
+- **Two rows that disagree are both ignored.** If an export lists someone as
+  both active and terminated, neither row is used, the person is left as they
+  were, and the audit table records it.
 - **New accounts get a random temporary password that nobody is shown.** It
   is never logged or stored. An account needs a password reset, or a
   Temporary Access Pass, before anyone can sign in to it.

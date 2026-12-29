@@ -72,7 +72,7 @@ def group_kind(group):
     return "graph"
 
 
-def offboard(client, employee, config, group_ids, dry_run=False, now=None):
+def offboard(client, employee, config, group_ids, dry_run=False, now=None, retry=False):
     """Offboard the account carrying this employee's ID. Returns actions.
 
     Lock out first, then clean up, recording each write as it lands, so a
@@ -80,6 +80,11 @@ def offboard(client, employee, config, group_ids, dry_run=False, now=None):
     date is stamped last and only if everything before it worked: a retry
     after a partial failure therefore runs the whole sequence again, and
     each step skips what is already done.
+
+    retry says an earlier attempt at this same leave failed. It matters for
+    someone rehired and leaving again: their account still carries the date
+    of the first leave, so once it is disabled it looks finished even if
+    revoking the sessions is what failed.
     """
     account = find_account(client, employee["employee_id"], LEAVER_FIELDS)
     if account is None:
@@ -114,7 +119,7 @@ def offboard(client, employee, config, group_ids, dry_run=False, now=None):
         actions.append(record(employee, "disable_account", upn, SKIPPED, "already disabled"))
     elif not attempt("disable_account", upn, lambda: client.update_user(user_id, {"accountEnabled": False})):
         return actions   # still signed in: nothing after this is worth doing yet
-    if stamped and account.get("accountEnabled") is False:
+    if stamped and account.get("accountEnabled") is False and not retry:
         actions.append(record(employee, "revoke_sessions", upn, SKIPPED, "already offboarded"))
     else:
         attempt("revoke_sessions", upn, lambda: client.revoke_sessions(user_id))
